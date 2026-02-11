@@ -11,15 +11,34 @@ from datetime import datetime
 # Configuration
 # =============================================================================
 
-VIDEO_PATH = "part10.mp4"
+VIDEO_PATH = "part11.mp4"
 CHUNK_DURATION = 5  # Duration of each chunk in seconds
-OVERLAP_DURATION = 1  # Overlap between consecutive chunks in seconds
+OVERLAP_DURATION = 0  # Overlap between consecutive chunks in seconds
 TEST_MODE = False  # When True, only process the first chunk
-MAX_CHUNKS = 5  # Max chunks to process when TEST_MODE is False (None = all chunks)
+MAX_CHUNKS = 6  # Max chunks to process when TEST_MODE is False (None = all chunks)
 
 # CSV output settings
 WRITE_CSV = True  # When True, write results to CSV file
 CSV_OUTPUT_BASE = "analysis_results"  # Base name for CSV output (timestamp will be appended)
+
+# FFmpeg configuration
+FFMPEG_BIN = os.path.join(
+    os.environ.get("LOCALAPPDATA", ""),
+    "Microsoft",
+    "WinGet",
+    "Packages",
+    "Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe",
+    "ffmpeg-8.0.1-full_build",
+    "bin",
+)
+FFMPEG_PATH = os.path.join(FFMPEG_BIN, "ffmpeg.exe")
+FFPROBE_PATH = os.path.join(FFMPEG_BIN, "ffprobe.exe")
+
+# Fallback to PATH if full paths don't exist
+if not os.path.exists(FFMPEG_PATH):
+    FFMPEG_PATH = "ffmpeg"
+if not os.path.exists(FFPROBE_PATH):
+    FFPROBE_PATH = "ffprobe"
 
 # =============================================================================
 # Initialize Portkey client
@@ -27,6 +46,9 @@ CSV_OUTPUT_BASE = "analysis_results"  # Base name for CSV output (timestamp will
 
 # Portkey acts as an AI gateway, routing requests to various LLM providers.
 # Here we're using it to access Vertex AI's Gemini model.
+#
+# IMPORTANT: You must be connected to NYU VPN to access this gateway.
+# The AI gateway is only accessible from within NYU's network.
 portkey = Portkey(
     base_url="https://ai-gateway.apps.cloud.rt.nyu.edu/v1",
     api_key="EqDE0l/W5eWkXWHHo8wS+DKvOHXv",
@@ -44,7 +66,7 @@ def get_video_duration(video_path):
         Duration in seconds as a float
     """
     cmd = [
-        "ffprobe",
+        FFPROBE_PATH,
         "-v",
         "quiet",
         "-print_format",
@@ -96,7 +118,7 @@ def create_video_chunks(video_path, chunk_duration, overlap_duration):
         # -c copy for stream copy (fast, no re-encoding)
         # -avoid_negative_ts make_zero helps with timestamp issues
         cmd = [
-            "ffmpeg",
+            FFMPEG_PATH,
             "-y",  # Overwrite output file
             "-ss",
             str(start_time),  # Seek to start time
@@ -157,7 +179,8 @@ def analyze_video_chunk(video_uri, start_time, end_time):
         "role": "system",
         "content": (
             "You are an urban-environment analysis model that processes street-level video clips. "
-            "Your job is to extract sidewalk-level conditions from video footage. "
+            "Your job is to classify each clip as a sidewalk segment or a road crossing, then "
+            "extract environment attributes relevant to pedestrian stress modeling. "
             "Rely ONLY on visible cues. Never infer from context such as neighborhood type, "
             "culture, or business presence. Your output MUST be a valid JSON object "
             "following the schema exactly, with no additional text."
@@ -166,39 +189,84 @@ def analyze_video_chunk(video_uri, start_time, end_time):
 
     # User message with video and analysis instructions
     user_prompt = (
-        "Analyze this video clip and extract conditions about the sidewalk segment "
-        "visible in the scene. If conditions change during the clip, report the "
+        "Analyze this video clip. If conditions change during the clip, report the "
         "PREDOMINANT condition throughout.\n\n"
-        "FIRST, determine if this is a valid sidewalk/street-level scene:\n"
-        "- Set is_sidewalk_scene to TRUE if the video shows an outdoor urban street or "
-        "sidewalk environment at ground level.\n"
-        "- Set is_sidewalk_scene to FALSE if the video shows: indoor scenes, close-ups of "
-        "people/animals/objects, non-urban environments (nature, rural areas), aerial or "
-        "elevated views, or any scene without a visible sidewalk or street.\n\n"
-        'If is_sidewalk_scene is FALSE, set all condition fields to "not_applicable" '
-        "but still provide a description of what IS visible in the video.\n\n"
-        "If is_sidewalk_scene is TRUE, analyze the following:\n\n"
-        "1. Odor Level (visible cues only)\n"
-        "Look for trash bags, dumpsters, leaking fluids, sewer grates, stagnant "
-        "water, food carts with smoke, or other visual indicators.\n"
-        'Options: "none", "mild", "noticeable", "strong"\n\n'
-        "2. Sunlight Exposure (sidewalk only)\n"
-        "Classify the sidewalk lighting using shadows and shading structures.\n"
-        'Options: "direct_sunlight", "partial_shade", "full_shade"\n\n'
-        "3. Crowdedness Level (close-distance people only)\n"
-        "Consider people walking, standing, or sitting on the sidewalk or public "
-        "space near the camera. Ignore far-background pedestrians. Note if people "
-        "enter or exit the frame during the clip.\n"
-        'Options: "empty", "sparse", "moderate", "crowded", "very_crowded"\n\n'
-        "4. Description\n"
-        "Provide a brief description (1-3 sentences) of what happens in the video clip.\n\n"
-        "Return ONLY this JSON object:\n"
+        "STEP 1 — Classify the scene type:\n"
+        "IMPORTANT: If the camera crosses a road or intersection at ANY point during "
+        "the clip — even briefly — classify the entire clip as \"crossing\".\n"
+        '- "crossing": The camera crosses a road or intersection at any point in the clip '
+        "(on a crosswalk, stepping onto the road, in the middle of a road, or at a "
+        "curb/intersection waiting to cross).\n"
+        '- "sidewalk": The camera is on a sidewalk or footpath for the ENTIRE clip '
+        "(no road crossing occurs at any moment).\n"
+        '- "other": Indoor scene, close-up of people/objects, non-urban environment, '
+        "aerial view, or any scene that is neither a sidewalk nor a crossing.\n\n"
+        'If scene_type is "other", set all condition fields to null '
+        "and provide only a description.\n\n"
+        '--- If scene_type is "crossing", analyze these (all boolean): ---\n\n'
+        "1. clear_visibility\n"
+        "TRUE if the pedestrian has a clear line of sight to oncoming traffic in both "
+        "directions. FALSE if parked cars, trucks, construction, or other obstacles "
+        "block the view.\n\n"
+        "2. fast_vehicles\n"
+        "TRUE if vehicles near the crossing are moving at a noticeably high speed. "
+        "FALSE if vehicles are slow, stopped, or no vehicles are visible.\n\n"
+        "3. multi_lane\n"
+        "TRUE if the road being crossed has more than one lane in any direction. "
+        "FALSE if it is a single-lane road.\n\n"
+        "4. two_way_traffic\n"
+        "TRUE if traffic flows in both directions on the road being crossed. "
+        "FALSE if it is a one-way street.\n\n"
+        "5. other_pedestrians\n"
+        "TRUE if other pedestrians are also crossing the road at the same time. "
+        "FALSE if the camera holder is crossing alone.\n\n"
+        '--- If scene_type is "sidewalk", analyze these: ---\n\n'
+        "1. sunlight_exposure\n"
+        "Classify the sunlight hitting the sidewalk.\n"
+        '- "high": Direct, harsh sunlight with strong shadows and no shade cover.\n'
+        '- "moderate": Partial shade or filtered sunlight (e.g., scattered tree cover, '
+        "intermittent building shadows).\n"
+        '- "low": Full shade — the sidewalk is mostly or entirely shaded by buildings, '
+        "awnings, scaffolding, or dense tree canopy.\n\n"
+        "2. odor_exposure\n"
+        "Estimate odor exposure based on visible sources ONLY.\n"
+        '- "none": No visible odor sources on or near the sidewalk.\n'
+        '- "low": Minor sources visible — small drains, weeds, a distant food cart, '
+        "a closed trash bin.\n"
+        '- "high": Major odor sources visible — loose trash or bags NOT inside a bin, '
+        "overflowing dumpster, garbage truck, visible smoke or exhaust.\n\n"
+        "3. crowdedness\n"
+        "Count pedestrians near the camera on the sidewalk. Ignore people far in the "
+        "background.\n"
+        '- "empty": No other pedestrians nearby.\n'
+        '- "sparse": 1-3 people in the immediate area.\n'
+        '- "moderate": 4-8 people; the sidewalk feels occupied but passable.\n'
+        '- "crowded": 9+ people; movement is restricted or requires weaving.\n\n'
+        "--- Always provide: ---\n"
+        "description: A brief (1-3 sentence) summary of what is visible in the clip.\n\n"
+        "Return ONLY the appropriate JSON object:\n\n"
+        'For "crossing":\n'
         "{\n"
-        '  "is_sidewalk_scene": true or false,\n'
-        '  "description": "Brief description of the video content",\n'
-        '  "odor_level": "none|mild|noticeable|strong|not_applicable",\n'
-        '  "sunlight_exposure": "direct_sunlight|partial_shade|full_shade|not_applicable",\n'
-        '  "crowdedness_level": "empty|sparse|moderate|crowded|very_crowded|not_applicable"\n'
+        '  "scene_type": "crossing",\n'
+        '  "description": "...",\n'
+        '  "clear_visibility": true or false,\n'
+        '  "fast_vehicles": true or false,\n'
+        '  "multi_lane": true or false,\n'
+        '  "two_way_traffic": true or false,\n'
+        '  "other_pedestrians": true or false\n'
+        "}\n\n"
+        'For "sidewalk":\n'
+        "{\n"
+        '  "scene_type": "sidewalk",\n'
+        '  "description": "...",\n'
+        '  "sunlight_exposure": "high|moderate|low",\n'
+        '  "odor_exposure": "none|low|high",\n'
+        '  "crowdedness": "empty|sparse|moderate|crowded"\n'
+        "}\n\n"
+        'For "other":\n'
+        "{\n"
+        '  "scene_type": "other",\n'
+        '  "description": "..."\n'
         "}"
     )
 
@@ -339,12 +407,20 @@ if __name__ == "__main__":
             print("  (Failed to parse JSON response)")
             print(f"  Raw: {analysis.get('raw_response', 'N/A')}")
         else:
-            is_sidewalk = analysis.get("is_sidewalk_scene", "N/A")
-            print(f"  Is Sidewalk Scene: {is_sidewalk}")
+            scene_type = analysis.get("scene_type", "N/A")
+            print(f"  Scene Type:        {scene_type}")
             print(f"  Description:       {analysis.get('description', 'N/A')}")
-            print(f"  Odor Level:        {analysis.get('odor_level', 'N/A')}")
-            print(f"  Sunlight Exposure: {analysis.get('sunlight_exposure', 'N/A')}")
-            print(f"  Crowdedness Level: {analysis.get('crowdedness_level', 'N/A')}")
+
+            if scene_type == "crossing":
+                print(f"  Clear Visibility:  {analysis.get('clear_visibility', 'N/A')}")
+                print(f"  Fast Vehicles:     {analysis.get('fast_vehicles', 'N/A')}")
+                print(f"  Multi-Lane:        {analysis.get('multi_lane', 'N/A')}")
+                print(f"  Two-Way Traffic:   {analysis.get('two_way_traffic', 'N/A')}")
+                print(f"  Other Pedestrians: {analysis.get('other_pedestrians', 'N/A')}")
+            elif scene_type == "sidewalk":
+                print(f"  Sunlight Exposure: {analysis.get('sunlight_exposure', 'N/A')}")
+                print(f"  Odor Exposure:     {analysis.get('odor_exposure', 'N/A')}")
+                print(f"  Crowdedness:       {analysis.get('crowdedness', 'N/A')}")
 
         print("-" * 60)
 
@@ -366,15 +442,22 @@ if __name__ == "__main__":
         csv_output_path = f"{CSV_OUTPUT_BASE}_{timestamp_suffix}.csv"
         print(f"\nWriting results to {csv_output_path}...")
 
-        # Define CSV columns
+        # Define CSV columns — includes fields for both scene types
         csv_columns = [
             "chunk",
             "timestamp",
-            "is_sidewalk_scene",
+            "scene_type",
             "description",
-            "odor_level",
+            # crossing fields
+            "clear_visibility",
+            "fast_vehicles",
+            "multi_lane",
+            "two_way_traffic",
+            "other_pedestrians",
+            # sidewalk fields
             "sunlight_exposure",
-            "crowdedness_level",
+            "odor_exposure",
+            "crowdedness",
         ]
 
         with open(csv_output_path, "w", newline="", encoding="utf-8") as csvfile:
@@ -389,22 +472,28 @@ if __name__ == "__main__":
                     row = {
                         "chunk": result["chunk"],
                         "timestamp": result["timestamp"],
-                        "is_sidewalk_scene": "PARSE_ERROR",
+                        "scene_type": "PARSE_ERROR",
                         "description": analysis.get("raw_response", "N/A"),
-                        "odor_level": "PARSE_ERROR",
-                        "sunlight_exposure": "PARSE_ERROR",
-                        "crowdedness_level": "PARSE_ERROR",
                     }
                 else:
+                    scene_type = analysis.get("scene_type", "")
                     row = {
                         "chunk": result["chunk"],
                         "timestamp": result["timestamp"],
-                        "is_sidewalk_scene": analysis.get("is_sidewalk_scene", ""),
+                        "scene_type": scene_type,
                         "description": analysis.get("description", ""),
-                        "odor_level": analysis.get("odor_level", ""),
-                        "sunlight_exposure": analysis.get("sunlight_exposure", ""),
-                        "crowdedness_level": analysis.get("crowdedness_level", ""),
                     }
+
+                    if scene_type == "crossing":
+                        row["clear_visibility"] = analysis.get("clear_visibility", "")
+                        row["fast_vehicles"] = analysis.get("fast_vehicles", "")
+                        row["multi_lane"] = analysis.get("multi_lane", "")
+                        row["two_way_traffic"] = analysis.get("two_way_traffic", "")
+                        row["other_pedestrians"] = analysis.get("other_pedestrians", "")
+                    elif scene_type == "sidewalk":
+                        row["sunlight_exposure"] = analysis.get("sunlight_exposure", "")
+                        row["odor_exposure"] = analysis.get("odor_exposure", "")
+                        row["crowdedness"] = analysis.get("crowdedness", "")
 
                 writer.writerow(row)
 
