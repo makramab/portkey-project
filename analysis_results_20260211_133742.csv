@@ -1,0 +1,2 @@
+chunk,timestamp,scene_type,description,clear_visibility,fast_vehicles,multi_lane,two_way_traffic,other_pedestrians,pedestrian_signal,has_median,complex_intersection,sunlight_exposure,odor_exposure,crowdedness
+1,02:00 - 02:05,crossing,"The camera is stationary at a street corner, waiting to cross a wide intersection featuring a median and multi-lane roads. Tall buildings and trees line the streets, and fallen leaves cover the sidewalk area.",True,False,True,True,False,True,True,False,,,

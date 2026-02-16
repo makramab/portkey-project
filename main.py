@@ -11,11 +11,12 @@ from datetime import datetime
 # Configuration
 # =============================================================================
 
-VIDEO_PATH = "part11.mp4"
+VIDEO_PATH = "part7.mp4"
 CHUNK_DURATION = 5  # Duration of each chunk in seconds
 OVERLAP_DURATION = 0  # Overlap between consecutive chunks in seconds
+START_TIME = 120  # Start processing from this second (0 = beginning)
 TEST_MODE = False  # When True, only process the first chunk
-MAX_CHUNKS = 6  # Max chunks to process when TEST_MODE is False (None = all chunks)
+MAX_CHUNKS = 1  # Max chunks to process when TEST_MODE is False (None = all chunks)
 
 # CSV output settings
 WRITE_CSV = True  # When True, write results to CSV file
@@ -79,7 +80,7 @@ def get_video_duration(video_path):
     return float(data["format"]["duration"])
 
 
-def create_video_chunks(video_path, chunk_duration, overlap_duration):
+def create_video_chunks(video_path, chunk_duration, overlap_duration, start_offset=0):
     """
     Split a video into overlapping chunks using ffmpeg.
 
@@ -89,6 +90,7 @@ def create_video_chunks(video_path, chunk_duration, overlap_duration):
         video_path: Path to the input video file
         chunk_duration: Length of each chunk in seconds
         overlap_duration: Overlap between consecutive chunks in seconds
+        start_offset: Start processing from this second (default: 0)
 
     Returns:
         List of tuples containing (start_time, end_time, chunk_path)
@@ -96,7 +98,7 @@ def create_video_chunks(video_path, chunk_duration, overlap_duration):
     total_duration = get_video_duration(video_path)
 
     chunks = []
-    start_time = 0
+    start_time = start_offset
 
     # Calculate chunk boundaries with overlap
     # Each chunk starts (chunk_duration - overlap_duration) seconds after the previous one
@@ -114,24 +116,15 @@ def create_video_chunks(video_path, chunk_duration, overlap_duration):
         temp_file.close()
 
         # Use ffmpeg to extract the chunk
-        # -ss before -i for fast seeking, -t for duration
-        # -c copy for stream copy (fast, no re-encoding)
-        # -avoid_negative_ts make_zero helps with timestamp issues
         cmd = [
             FFMPEG_PATH,
-            "-y",  # Overwrite output file
-            "-ss",
-            str(start_time),  # Seek to start time
-            "-i",
-            video_path,  # Input file
-            "-t",
-            str(duration),  # Duration of chunk
-            "-c",
-            "copy",  # Stream copy (no re-encoding)
-            "-avoid_negative_ts",
-            "make_zero",
-            "-loglevel",
-            "error",  # Only show errors
+            "-y",
+            "-ss", str(start_time),
+            "-i", video_path,
+            "-t", str(duration),
+            "-c", "copy",
+            "-avoid_negative_ts", "make_zero",
+            "-loglevel", "error",
             temp_path,
         ]
 
@@ -191,23 +184,33 @@ def analyze_video_chunk(video_uri, start_time, end_time):
     user_prompt = (
         "Analyze this video clip. If conditions change during the clip, report the "
         "PREDOMINANT condition throughout.\n\n"
+        "PROXIMITY RULES — different fields use different ranges:\n"
+        "- Sunlight & odor: assess within ~1 meter of the camera holder only.\n"
+        "- Crowdedness: assess within ~3-5 meters of the camera holder.\n"
+        "- Crossing fields & scene type: use the full visible scene.\n\n"
         "STEP 1 — Classify the scene type:\n"
-        "IMPORTANT: If the camera crosses a road or intersection at ANY point during "
-        "the clip — even briefly — classify the entire clip as \"crossing\".\n"
-        '- "crossing": The camera crosses a road or intersection at any point in the clip '
-        "(on a crosswalk, stepping onto the road, in the middle of a road, or at a "
-        "curb/intersection waiting to cross).\n"
-        '- "sidewalk": The camera is on a sidewalk or footpath for the ENTIRE clip '
-        "(no road crossing occurs at any moment).\n"
+        "IMPORTANT: Classify as \"crossing\" ONLY when the camera has REACHED the "
+        "corner/curb and STOPPED (waiting to cross), or is actively stepping onto "
+        "or walking across the road. If the camera is still WALKING ALONG a sidewalk "
+        "and a crossing is merely visible ahead, that is still \"sidewalk\".\n"
+        '- "crossing": The camera has stopped at a corner or curb and is waiting to '
+        "cross, is stepping onto the road, or is walking across an intersection/crosswalk.\n"
+        '- "sidewalk": The camera is walking along a sidewalk or footpath. This includes '
+        "approaching a crossing that is visible ahead, as long as the person is still "
+        "moving along the sidewalk and has not stopped at the curb.\n"
         '- "other": Indoor scene, close-up of people/objects, non-urban environment, '
         "aerial view, or any scene that is neither a sidewalk nor a crossing.\n\n"
         'If scene_type is "other", set all condition fields to null '
         "and provide only a description.\n\n"
         '--- If scene_type is "crossing", analyze these (all boolean): ---\n\n'
         "1. clear_visibility\n"
-        "TRUE if the pedestrian has a clear line of sight to oncoming traffic in both "
-        "directions. FALSE if parked cars, trucks, construction, or other obstacles "
-        "block the view.\n\n"
+        "TRUE if the pedestrian has a clear line of sight to oncoming traffic from "
+        "the direction it is approaching. Only consider obstacles on the SAME side or "
+        "in the PATH the pedestrian must cross — e.g., parked cars at the curb, "
+        "construction barriers, or double-parked vehicles blocking the view of "
+        "approaching traffic. Vehicles parked on the FAR side of a one-way street "
+        "(where traffic is NOT coming from) do NOT reduce visibility. "
+        "FALSE if static obstacles block the view of approaching traffic.\n\n"
         "2. fast_vehicles\n"
         "TRUE if vehicles near the crossing are moving at a noticeably high speed. "
         "FALSE if vehicles are slow, stopped, or no vehicles are visible.\n\n"
@@ -220,21 +223,38 @@ def analyze_video_chunk(video_uri, start_time, end_time):
         "5. other_pedestrians\n"
         "TRUE if other pedestrians are also crossing the road at the same time. "
         "FALSE if the camera holder is crossing alone.\n\n"
+        "6. pedestrian_signal\n"
+        "TRUE only if a pedestrian traffic light or walk signal controls the SPECIFIC "
+        "crosswalk the camera holder is crossing or waiting to cross (i.e., the signal "
+        "faces the camera from the opposite side of that crosswalk). Signals visible on "
+        "other crosswalk directions at the same intersection do NOT count. "
+        "FALSE if there is no pedestrian signal for the camera holder's crossing direction.\n\n"
+        "7. has_median\n"
+        "TRUE if the road being crossed has a median, center island, or physical "
+        "divider separating traffic directions. FALSE if there is no median.\n\n"
+        "8. complex_intersection\n"
+        "TRUE if 3 or more streets converge at the intersection (e.g., a 5-point "
+        "or 6-point intersection where extra roads merge in). A standard 4-way "
+        "intersection (2 streets crossing) or a T-junction is NOT complex. "
+        "FALSE if only 2 streets meet.\n\n"
         '--- If scene_type is "sidewalk", analyze these: ---\n\n'
         "1. sunlight_exposure\n"
-        "Classify the sunlight hitting the sidewalk.\n"
+        "Classify the sunlight hitting the sidewalk within 1 meter of the camera.\n"
         '- "high": Direct, harsh sunlight with strong shadows and no shade cover.\n'
-        '- "moderate": Partial shade or filtered sunlight (e.g., scattered tree cover, '
-        "intermittent building shadows).\n"
-        '- "low": Full shade — the sidewalk is mostly or entirely shaded by buildings, '
-        "awnings, scaffolding, or dense tree canopy.\n\n"
+        '- "moderate": Partial shade or filtered sunlight (e.g., tree canopy, '
+        "building shadows, awnings).\n"
+        '- "low": ONLY when there is scaffolding directly overhead blocking sunlight '
+        "above the camera holder. Tree shade or building shade alone is NOT low — "
+        "that is moderate.\n\n"
         "2. odor_exposure\n"
-        "Estimate odor exposure based on visible sources ONLY.\n"
-        '- "none": No visible odor sources on or near the sidewalk.\n'
-        '- "low": Minor sources visible — small drains, weeds, a distant food cart, '
-        "a closed trash bin.\n"
-        '- "high": Major odor sources visible — loose trash or bags NOT inside a bin, '
-        "overflowing dumpster, garbage truck, visible smoke or exhaust.\n\n"
+        "Estimate odor exposure based on visible sources within 1 meter ONLY.\n"
+        '- "none": No visible odor sources near the camera. Closed trash bins, '
+        "clean sidewalks, and small drains do NOT count as odor sources.\n"
+        '- "low": Minor sources visible — weeds, a single open trash bin, '
+        "a food cart with smoke, or a small amount of litter.\n"
+        '- "high": ONLY when there is a LARGE pile of plastic trash bags sitting '
+        "outside of a trash can (not inside a bin), OR a garbage/trash truck is "
+        "parked nearby. A few pieces of litter or a closed bin is NOT high.\n\n"
         "3. crowdedness\n"
         "Count pedestrians near the camera on the sidewalk. Ignore people far in the "
         "background.\n"
@@ -253,7 +273,10 @@ def analyze_video_chunk(video_uri, start_time, end_time):
         '  "fast_vehicles": true or false,\n'
         '  "multi_lane": true or false,\n'
         '  "two_way_traffic": true or false,\n'
-        '  "other_pedestrians": true or false\n'
+        '  "other_pedestrians": true or false,\n'
+        '  "pedestrian_signal": true or false,\n'
+        '  "has_median": true or false,\n'
+        '  "complex_intersection": true or false\n'
         "}\n\n"
         'For "sidewalk":\n'
         "{\n"
@@ -304,7 +327,7 @@ if __name__ == "__main__":
     print("-" * 60)
 
     # Split the video into overlapping chunks
-    chunks = create_video_chunks(VIDEO_PATH, CHUNK_DURATION, OVERLAP_DURATION)
+    chunks = create_video_chunks(VIDEO_PATH, CHUNK_DURATION, OVERLAP_DURATION, START_TIME)
     print(f"Created {len(chunks)} chunks")
 
     # Determine how many chunks to process
@@ -417,6 +440,9 @@ if __name__ == "__main__":
                 print(f"  Multi-Lane:        {analysis.get('multi_lane', 'N/A')}")
                 print(f"  Two-Way Traffic:   {analysis.get('two_way_traffic', 'N/A')}")
                 print(f"  Other Pedestrians: {analysis.get('other_pedestrians', 'N/A')}")
+                print(f"  Pedestrian Signal: {analysis.get('pedestrian_signal', 'N/A')}")
+                print(f"  Has Median:        {analysis.get('has_median', 'N/A')}")
+                print(f"  Complex Intersect: {analysis.get('complex_intersection', 'N/A')}")
             elif scene_type == "sidewalk":
                 print(f"  Sunlight Exposure: {analysis.get('sunlight_exposure', 'N/A')}")
                 print(f"  Odor Exposure:     {analysis.get('odor_exposure', 'N/A')}")
@@ -454,6 +480,9 @@ if __name__ == "__main__":
             "multi_lane",
             "two_way_traffic",
             "other_pedestrians",
+            "pedestrian_signal",
+            "has_median",
+            "complex_intersection",
             # sidewalk fields
             "sunlight_exposure",
             "odor_exposure",
@@ -490,6 +519,9 @@ if __name__ == "__main__":
                         row["multi_lane"] = analysis.get("multi_lane", "")
                         row["two_way_traffic"] = analysis.get("two_way_traffic", "")
                         row["other_pedestrians"] = analysis.get("other_pedestrians", "")
+                        row["pedestrian_signal"] = analysis.get("pedestrian_signal", "")
+                        row["has_median"] = analysis.get("has_median", "")
+                        row["complex_intersection"] = analysis.get("complex_intersection", "")
                     elif scene_type == "sidewalk":
                         row["sunlight_exposure"] = analysis.get("sunlight_exposure", "")
                         row["odor_exposure"] = analysis.get("odor_exposure", "")

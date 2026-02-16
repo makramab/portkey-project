@@ -1,0 +1,3 @@
+chunk,timestamp,scene_type,description,clear_visibility,fast_vehicles,multi_lane,two_way_traffic,other_pedestrians,sunlight_exposure,odor_exposure,crowdedness
+1,02:16 - 02:21,crossing,"The camera is stationary at a street corner under overhead scaffolding, looking out at a crosswalk and intersection where a yellow truck is turning. The view of the street is partially obstructed by the scaffolding poles and a trash bin in the foreground.",False,False,True,False,False,,,
+2,02:21 - 02:26,crossing,"The camera is stationary at a street corner under scaffolding, looking out at an intersection marked with crosswalks. A large yellow truck turns through the intersection, followed by a black SUV and a cyclist passing by on the one-way street.",True,False,True,False,False,,,

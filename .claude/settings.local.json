@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(winget install:*)",
+      "Bash(python main.py:*)",
+      "Bash(pip install:*)",
+      "Bash(python -c \"import os,json,subprocess; ffprobe=os.path.join\\(os.environ.get\\(''LOCALAPPDATA'',''''\\),''Microsoft'',''WinGet'',''Packages'',''Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe'',''ffmpeg-8.0.1-full_build'',''bin'',''ffprobe.exe''\\); r=subprocess.run\\([ffprobe,''-v'',''quiet'',''-print_format'',''json'',''-show_format'',''part7.mp4''],capture_output=True,text=True\\); print\\(json.loads\\(r.stdout\\)[''format''][''duration'']\\)\")",
+      "Bash(ls:*)",
+      "Read(//c/Users/afrai/OneDrive/Documents/GitHub/portkey-project/**)"
+    ]
+  }
+}
